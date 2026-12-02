@@ -7,31 +7,49 @@ from nectar_tools import test
 from nectar_tools.tests import fakes
 
 
-# Datastore version name -> version id, per datastore type. The default
-# version of each datastore is the newest one.
+# Datastore versions per datastore type as (name, version number, id,
+# active). Both datastores have retired versions and mysql has two
+# active release series, of which 8.0 is the default.
 VERSIONS = {
-    'mysql': {'5.7': 'v-mysql-5.7', '8.0': 'v-mysql-8.0'},
-    'postgresql': {'11': 'v-pg-11', '16': 'v-pg-16'},
+    'mysql': [
+        ('5.7', '5.7', 'v-mysql-5.7', 0),
+        ('8.0-59', '8.0-59', 'v-mysql-8.0-59', 0),
+        ('8.0', '8.0.46', 'v-mysql-8.0', 1),
+        ('8.4.9', '8.4.9', 'v-mysql-8.4.9', 0),
+        ('8.4', '8.4.11', 'v-mysql-8.4', 1),
+    ],
+    'postgresql': [
+        ('11', '11', 'v-pg-11', 0),
+        ('16-23', '16-23', 'v-pg-16-23', 0),
+        ('16', '16.14', 'v-pg-16', 1),
+    ],
 }
 DEFAULTS = {'mysql': 'v-mysql-8.0', 'postgresql': 'v-pg-16'}
 
 
 def fake_instance(id, ds_type='mysql', ds_version='8.0', tenant_id='proj'):
+    datastore = {'type': ds_type, 'version': ds_version}
+    for name, number, _vid, _active in VERSIONS[ds_type]:
+        if name == ds_version:
+            datastore['version_number'] = number
     return SimpleNamespace(
         id=id,
         status='HEALTHY',
-        datastore={'type': ds_type, 'version': ds_version},
+        datastore=datastore,
         volume={'size': 10, 'used': 4},
         tenant_id=tenant_id,
     )
 
 
-def get_version(ds_type, name_or_id):
-    """Stand-in for datastore_versions.get, by name or by id."""
-    for name, vid in VERSIONS[ds_type].items():
-        if name_or_id in (name, vid):
+def get_version(ds_type, version_id):
+    """Stand-in for datastore_versions.get, by id only.
+
+    Names aren't unique, so the command must look versions up by id.
+    """
+    for name, _number, vid, _active in VERSIONS[ds_type]:
+        if version_id == vid:
             return SimpleNamespace(id=vid, name=name)
-    raise KeyError(name_or_id)
+    raise KeyError(version_id)
 
 
 class TroveDatastoreUpgradesCmdTests(test.TestCase):
@@ -59,8 +77,20 @@ class TroveDatastoreUpgradesCmdTests(test.TestCase):
     def _setup_trove(self, cmd, instances):
         by_id = {inst.id: inst for inst in instances}
         cmd.t_client.datastores.list.return_value = [
-            SimpleNamespace(name=name, default_version=vid)
-            for name, vid in DEFAULTS.items()
+            SimpleNamespace(
+                name=ds_type,
+                default_version=DEFAULTS[ds_type],
+                versions=[
+                    {
+                        'id': vid,
+                        'name': name,
+                        'version': number,
+                        'active': active,
+                    }
+                    for name, number, vid, active in versions
+                ],
+            )
+            for ds_type, versions in VERSIONS.items()
         ]
         cmd.t_client.mgmt_instances.list.return_value = instances
         cmd.t_client.instances.get.side_effect = lambda id: by_id[id]
@@ -84,7 +114,7 @@ class TroveDatastoreUpgradesCmdTests(test.TestCase):
         self.assertEqual(3, notify.call_count)
         notified = [call.args[0] for call in notify.call_args_list]
         self.assertEqual(instances, notified)
-        # Each call gets the datastore's default (latest) version.
+        # Each of these is the default (latest) version of its datastore.
         for call in notify.call_args_list:
             inst, ds_type, ds_version, latest = call.args
             self.assertEqual(inst.datastore['type'], ds_type)
@@ -182,6 +212,92 @@ class TroveDatastoreUpgradesCmdTests(test.TestCase):
 
         notify.assert_not_called()
         cmd.notifier.send_message.assert_not_called()
+
+    def _targets(self, action, instances):
+        """Run the action and return {instance id: target version id}"""
+        cmd = self._make_cmd(action=action, template='maintenance')
+        self._setup_trove(cmd, instances)
+        with mock.patch.object(cmd, 'notify', return_value=True) as notify:
+            cmd.run()
+        return {
+            call.args[0].id: call.args[3].id for call in notify.call_args_list
+        }
+
+    def test_notify_skips_all_active_versions(self):
+        instances = [
+            fake_instance('mysql-80', 'mysql', '8.0'),
+            fake_instance('mysql-84', 'mysql', '8.4'),
+            fake_instance('pg-16', 'postgresql', '16'),
+        ]
+        self.assertEqual({}, self._targets('notify', instances))
+
+    def test_notify_targets_active_version_of_same_series(self):
+        instances = [
+            fake_instance('a', 'mysql', '8.0-59'),
+            fake_instance('b', 'mysql', '8.4.9'),
+            fake_instance('c', 'postgresql', '16-23'),
+        ]
+        self.assertEqual(
+            {'a': 'v-mysql-8.0', 'b': 'v-mysql-8.4', 'c': 'v-pg-16'},
+            self._targets('notify', instances),
+        )
+
+    def test_notify_targets_default_when_series_retired(self):
+        instances = [
+            fake_instance('a', 'mysql', '5.7'),
+            fake_instance('b', 'postgresql', '11'),
+        ]
+        self.assertEqual(
+            {'a': 'v-mysql-8.0', 'b': 'v-pg-16'},
+            self._targets('notify', instances),
+        )
+
+    def test_announce_targets_own_active_version(self):
+        instances = [
+            fake_instance('a', 'mysql', '8.4'),
+            fake_instance('b', 'mysql', '8.4.9'),
+        ]
+        self.assertEqual(
+            {'a': 'v-mysql-8.4', 'b': 'v-mysql-8.4'},
+            self._targets('announce', instances),
+        )
+
+    def test_upgrade_uses_series_target(self):
+        cmd = self._make_cmd(action='upgrade')
+        instances = [
+            fake_instance('a', 'mysql', '8.4'),
+            fake_instance('b', 'mysql', '8.4.9'),
+        ]
+        self._setup_trove(cmd, instances)
+
+        with mock.patch.object(cmd, 'upgrade') as upgrade:
+            cmd.run()
+
+        upgrade.assert_called_once()
+        inst, target = upgrade.call_args.args
+        self.assertEqual('b', inst.id)
+        self.assertEqual('v-mysql-8.4', target.id)
+
+    def test_unknown_version_skipped(self):
+        cmd = self._make_cmd(action='upgrade')
+        self._setup_trove(cmd, [fake_instance('a', 'mysql', '9.0')])
+
+        with mock.patch.object(cmd, 'upgrade') as upgrade:
+            cmd.run()
+
+        upgrade.assert_not_called()
+
+    def test_version_number_defaults_to_name(self):
+        cmd = self._make_cmd(action='notify')
+        inst = fake_instance('a', 'mysql', '8.0-59')
+        del inst.datastore['version_number']
+        self._setup_trove(cmd, [inst])
+
+        with mock.patch.object(cmd, 'notify', return_value=True) as notify:
+            cmd.run()
+
+        notify.assert_called_once()
+        self.assertEqual('v-mysql-8.0', notify.call_args.args[3].id)
 
 
 class NotifyTests(test.TestCase):

@@ -111,12 +111,60 @@ class TroveDatastoreUpgradesCmd(cmd_base.CmdBase):
             help='Only process this many eligible instances.',
         )
 
+    def _load_datastores(self):
+        """Index every datastore version by datastore name
+
+        Version names are only unique per datastore together with the
+        version number, so both are part of the key.
+        """
+        self.default_versions = {}
+        self.versions = {}
+        for ds in self.t_client.datastores.list():
+            self.default_versions[ds.name] = ds.default_version
+            self.versions[ds.name] = {
+                (v['name'], v.get('version')): v for v in ds.versions
+            }
+
+    def _get_target_version_id(self, ds_type, ds_version, ds_version_number):
+        """Return the ID of the version an instance should be running
+
+        A datastore can have several active versions at once, e.g. one
+        per supported major release. An instance on an active version
+        is up to date and its target is that version. An instance on a
+        retired version should move to the active version of the same
+        release series, e.g. mysql 8.0-59 to 8.0 and not to 8.4, and
+        only to the datastore's default version when its series has no
+        active version left.
+
+        Returns None if trove doesn't know the instance's version.
+        """
+        versions = self.versions.get(ds_type, {})
+        version = versions.get((ds_version, ds_version_number))
+        if version is None:
+            return None
+        if version.get('active'):
+            return version['id']
+        series = [
+            v
+            for v in versions.values()
+            if v.get('active')
+            and (
+                ds_version == v['name']
+                or ds_version.startswith((v['name'] + '-', v['name'] + '.'))
+            )
+        ]
+        if not series:
+            return self.default_versions[ds_type]
+        default = self.default_versions[ds_type]
+        # Prefer the most specific series, then the default version
+        series.sort(
+            key=lambda v: (len(v['name']), v['id'] == default), reverse=True
+        )
+        return series[0]['id']
+
     def run(self):
         count = 0
-        default_datastores = {}
-        datastores = self.t_client.datastores.list()
-        for ds in datastores:
-            default_datastores[ds.name] = ds.default_version
+        self._load_datastores()
         if self.args.instance:
             instances = [self.t_client.instances.get(self.args.instance)]
         else:
@@ -134,12 +182,29 @@ class TroveDatastoreUpgradesCmd(cmd_base.CmdBase):
                 self.args.datastore_version_regex, ds_version
             ):
                 continue
+            # Older trove releases don't report the version number, in
+            # which case it is the same as the version name.
+            ds_version_number = inst.datastore.get(
+                'version_number', ds_version
+            )
+            target_id = self._get_target_version_id(
+                ds_type, ds_version, ds_version_number
+            )
+            if target_id is None:
+                print(
+                    f"Unknown datastore version, {inst.id} running "
+                    f"{ds_type} {ds_version} ({ds_version_number}), skipping"
+                )
+                continue
+            current_id = self.versions[ds_type][
+                (ds_version, ds_version_number)
+            ]['id']
             if self.action == 'announce':
                 if self.limit and count >= self.limit:
                     print("Limit reached")
                     break
                 ds_latest_version = self.t_client.datastore_versions.get(
-                    ds_type, default_datastores[ds_type]
+                    ds_type, target_id
                 )
                 print(
                     f"Announcing to {inst.id} running {ds_type} {ds_version}"
@@ -147,20 +212,18 @@ class TroveDatastoreUpgradesCmd(cmd_base.CmdBase):
                 if self.notify(inst, ds_type, ds_version, ds_latest_version):
                     count += 1
                 continue
-            datastore_version = self.t_client.datastore_versions.get(
-                ds_type, ds_version
-            )
-            if default_datastores[ds_type] != datastore_version.id:
+            if target_id != current_id:
                 if self.limit and count >= self.limit:
                     print("Limit reached")
                     break
                 ds_latest_version = self.t_client.datastore_versions.get(
-                    ds_type, default_datastores[ds_type]
+                    ds_type, target_id
                 )
                 used = inst.volume.get('used', 'Unknown')
                 print(
                     f"Outdated datastore, {inst.id} "
-                    f"running {ds_type} {ds_version}. Used space={used}GB"
+                    f"running {ds_type} {ds_version}, latest is "
+                    f"{ds_latest_version.name}. Used space={used}GB"
                 )
                 if self.action == 'notify':
                     if self.notify(

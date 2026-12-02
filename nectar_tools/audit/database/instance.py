@@ -263,17 +263,39 @@ class DatabaseInstanceAuditor(base.Auditor):
                     LOG.debug(f"Instance {inst.id} RPC communication active")
 
     def check_datastore_latest(self):
-        default_datastores = {}
-        datastores = self.t_client.datastores.list()
-        for ds in datastores:
-            default_datastores[ds.name] = ds.default_version
+        """Report instances running a retired datastore version
+
+        A datastore can have several active versions at once, e.g. one
+        per supported major release, so an instance is only outdated
+        when its datastore version is no longer active. Comparing with
+        the datastore's single default version would flag every
+        instance on any of the other active versions.
+        """
+        active = {}
+        for ds in self.t_client.datastores.list():
+            for version in ds.versions:
+                # Version names are only unique per datastore together
+                # with the version number.
+                key = (ds.name, version['name'], version.get('version'))
+                active[key] = bool(version.get('active'))
         for inst in self.t_client.mgmt_instances.list():
             ds_type = inst.datastore.get('type')
             ds_version = inst.datastore.get('version')
-            datastore_version = self.t_client.datastore_versions.get(
-                ds_type, ds_version
+            # Older trove releases don't report the version number, in
+            # which case it is the same as the version name.
+            ds_version_number = inst.datastore.get(
+                'version_number', ds_version
             )
-            if default_datastores[ds_type] != datastore_version.id:
+            key = (ds_type, ds_version, ds_version_number)
+            if key not in active:
+                LOG.error(
+                    "Unknown datastore version, %s running %s %s (%s)",
+                    inst.id,
+                    ds_type,
+                    ds_version,
+                    ds_version_number,
+                )
+            elif not active[key]:
                 LOG.error(
                     "Outdated datastore, %s running %s %s",
                     inst.id,

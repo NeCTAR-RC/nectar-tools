@@ -1,0 +1,17 @@
+---
+fixes:
+  - |
+    The ``check_datastore_latest`` check of ``nectar-database-audit`` no
+    longer reports instances on an active datastore version as outdated.
+    Since the trove upgrade a datastore can have several active versions,
+    for example MySQL 8.0 and 8.4, and the check compared every instance
+    with the single default version of its datastore. It now reports an
+    instance only when its datastore version is no longer active.
+  - |
+    ``nectar-trove-upgrade-notifier`` had the same problem and would
+    have treated an instance on an active non-default version, such as
+    MySQL 8.4, as needing an "upgrade" to the default 8.0. It now only
+    acts on instances whose datastore version is no longer active, and
+    targets the active version of the same release series, for example
+    MySQL 8.0-59 to 8.0. It falls back to the datastore's default version
+    only when the series has no active version left.

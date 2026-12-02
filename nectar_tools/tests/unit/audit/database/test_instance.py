@@ -195,3 +195,104 @@ class CleanStaleGuestagentQueuesTests(test.TestCase):
             ['list_queues', 'list_instances'],
             [c[0] for c in manager.mock_calls],
         )
+
+
+def fake_datastore(name, versions):
+    datastore = mock.Mock(
+        versions=[
+            {
+                'id': f'{name}-{number}',
+                'name': v_name,
+                'version': number,
+                'active': active,
+            }
+            for v_name, number, active in versions
+        ]
+    )
+    # name can't be passed to the Mock constructor, it names the mock
+    datastore.name = name
+    return datastore
+
+
+def fake_instance(id, ds_type, version, version_number=None):
+    datastore = {'type': ds_type, 'version': version}
+    if version_number:
+        datastore['version_number'] = version_number
+    return mock.Mock(id=id, datastore=datastore)
+
+
+class CheckDatastoreLatestTests(test.TestCase):
+    def _get_auditor(self, instances):
+        with test.nested(
+            mock.patch('nectar_tools.auth.get_openstacksdk'),
+            mock.patch('nectar_tools.auth.get_nova_client'),
+            mock.patch('nectar_tools.auth.get_trove_client'),
+            mock.patch('nectar_tools.auth.get_cinder_client'),
+            mock.patch('nectar_tools.auth.get_keystone_client'),
+        ):
+            auditor = instance.DatabaseInstanceAuditor(
+                ks_session=mock.Mock(), dry_run=True
+            )
+        auditor.t_client.datastores.list.return_value = [
+            fake_datastore(
+                'mysql',
+                [
+                    ('8.0-59', '8.0-59', 0),
+                    ('8.0', '8.0.46', 1),
+                    ('8.4', '8.4.11', 1),
+                    ('8.4', '8.4.9', 0),
+                ],
+            ),
+            fake_datastore('postgresql', [('16', '16.14', 1)]),
+        ]
+        auditor.t_client.mgmt_instances.list.return_value = instances
+        return auditor
+
+    def _run(self, instances):
+        auditor = self._get_auditor(instances)
+        with mock.patch.object(instance, 'LOG') as log:
+            auditor.check_datastore_latest()
+        return log
+
+    def test_all_active_versions_are_current(self):
+        log = self._run(
+            [
+                fake_instance('a', 'mysql', '8.0', '8.0.46'),
+                fake_instance('b', 'mysql', '8.4', '8.4.11'),
+                fake_instance('c', 'postgresql', '16', '16.14'),
+            ]
+        )
+        log.error.assert_not_called()
+
+    def test_inactive_version_is_outdated(self):
+        log = self._run(
+            [
+                fake_instance('a', 'mysql', '8.0-59', '8.0-59'),
+                fake_instance('b', 'mysql', '8.4', '8.4.11'),
+            ]
+        )
+        log.error.assert_called_once_with(
+            "Outdated datastore, %s running %s %s", 'a', 'mysql', '8.0-59'
+        )
+
+    def test_same_name_distinguished_by_version_number(self):
+        log = self._run([fake_instance('a', 'mysql', '8.4', '8.4.9')])
+        log.error.assert_called_once_with(
+            "Outdated datastore, %s running %s %s", 'a', 'mysql', '8.4'
+        )
+
+    def test_no_version_number(self):
+        log = self._run([fake_instance('a', 'mysql', '8.0-59')])
+        log.error.assert_called_once_with(
+            "Outdated datastore, %s running %s %s", 'a', 'mysql', '8.0-59'
+        )
+
+    def test_unknown_version(self):
+        log = self._run([fake_instance('a', 'mysql', '9.0', '9.0.1')])
+        log.error.assert_called_once_with(
+            "Unknown datastore version, %s running %s %s (%s)",
+            'a',
+            'mysql',
+            '9.0',
+            '9.0.1',
+        )
