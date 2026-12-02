@@ -221,6 +221,66 @@ def fake_instance(id, ds_type, version, version_number=None):
     return mock.Mock(id=id, datastore=datastore)
 
 
+class CleanStaleInstancesTests(test.TestCase):
+    def _get_auditor(self, servers):
+        with test.nested(
+            mock.patch('nectar_tools.auth.get_openstacksdk'),
+            mock.patch('nectar_tools.auth.get_nova_client'),
+            mock.patch('nectar_tools.auth.get_trove_client'),
+            mock.patch('nectar_tools.auth.get_cinder_client'),
+            mock.patch('nectar_tools.auth.get_keystone_client'),
+        ):
+            auditor = instance.DatabaseInstanceAuditor(
+                ks_session=None, dry_run=False
+            )
+        auditor.t_client.mgmt_instances.list.return_value = [
+            mock.Mock(server_id='live-server')
+        ]
+        auditor.n_client.servers.list.return_value = servers
+        return auditor
+
+    @staticmethod
+    def _server(id, secgroups=None):
+        server = mock.Mock(spec=['id', 'security_groups'])
+        server.id = id
+        if secgroups is None:
+            # nova omits the attribute when a server has no ports
+            del server.security_groups
+        else:
+            server.security_groups = [{'name': g} for g in secgroups]
+        return server
+
+    def test_deletes_stale(self):
+        auditor = self._get_auditor(
+            [
+                self._server('live-server', ['trove_sg-1']),
+                self._server('stale-server', ['trove_sg-2']),
+                self._server('no-secgroups'),
+            ]
+        )
+        auditor.clean_stale_instances()
+        auditor.n_client.servers.delete.assert_has_calls(
+            [
+                mock.call(server='stale-server'),
+                mock.call(server='no-secgroups'),
+            ],
+            any_order=True,
+        )
+        self.assertEqual(2, auditor.n_client.servers.delete.call_count)
+
+    def test_ignores_bastion(self):
+        auditor = self._get_auditor(
+            [
+                self._server('live-server', ['trove_sg-1']),
+                self._server(
+                    'bastion', ['default', instance.BASTION_SECGROUP]
+                ),
+            ]
+        )
+        auditor.clean_stale_instances()
+        auditor.n_client.servers.delete.assert_not_called()
+
+
 class CheckDatastoreLatestTests(test.TestCase):
     def _get_auditor(self, instances):
         with test.nested(

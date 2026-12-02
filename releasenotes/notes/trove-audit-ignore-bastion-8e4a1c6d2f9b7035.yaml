@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    The database instance auditor's ``clean_stale_instances`` check no
+    longer deletes nova instances in the trove project that have the
+    ``db-access-bastion`` security group. These are bastion hosts, not
+    stale database instances.

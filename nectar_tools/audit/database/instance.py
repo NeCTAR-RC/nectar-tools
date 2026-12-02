@@ -24,6 +24,11 @@ GUESTAGENT_QUEUE_RE = re.compile(
     rf'^guestagent\.(?P<instance_id>{UUID_RE})(?:\.|_fanout_|$)'
 )
 
+# Bastion hosts used to access database instances live in the trove
+# project but aren't managed by trove, they are identified by this
+# security group.
+BASTION_SECGROUP = 'db-access-bastion'
+
 
 def guestagent_queue_instance_id(name):
     """Return the ID of the instance a guestagent queue belongs to
@@ -81,7 +86,15 @@ class DatabaseInstanceAuditor(base.Auditor):
         n_instances = self.n_client.servers.list(search_opts=search_opts)
 
         t_ids = set([i.server_id for i in t_instances])
-        n_ids = set([i.id for i in n_instances])
+        n_ids = set()
+        for i in n_instances:
+            secgroups = [
+                g.get('name') for g in getattr(i, 'security_groups', [])
+            ]
+            if BASTION_SECGROUP in secgroups:
+                LOG.debug("Skipping bastion instance %s", i.id)
+                continue
+            n_ids.add(i.id)
 
         stale = n_ids - t_ids
         for i in stale:
