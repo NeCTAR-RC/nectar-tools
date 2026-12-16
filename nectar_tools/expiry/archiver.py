@@ -1398,6 +1398,16 @@ class MagnumArchiver(Archiver):
                     cluster.uuid,
                 )
                 continue
+            if cluster.status == 'DELETE_IN_PROGRESS':
+                # Magnum already has the delete. Asking again and waiting
+                # again only holds up the archivers that run after this
+                # one, and they may be what the cluster is waiting on.
+                LOG.info(
+                    "%s: COE cluster %s is already deleting, not waiting",
+                    self.project.id,
+                    cluster.uuid,
+                )
+                continue
             LOG.info(
                 "%s: Deleting COE cluster %s",
                 self.project.id,
@@ -1407,12 +1417,24 @@ class MagnumArchiver(Archiver):
             # deletion/finalizer handling, so unpause it first or the
             # magnum delete below can leave it stuck.
             self._set_cluster_paused(cluster, False)
-            self.remove_resource(
-                self.m_client.clusters.delete,
-                self.m_client.clusters.get,
-                cluster.uuid,
-                magnum_exc.NotFound,
-            )
+            try:
+                self.remove_resource(
+                    self.m_client.clusters.delete,
+                    self.m_client.clusters.get,
+                    cluster.uuid,
+                    magnum_exc.NotFound,
+                )
+            except exceptions.TimeoutError:
+                # Don't abort the project's delete. A cluster can be stuck
+                # on a load balancer it left on its network, which the
+                # octavia archiver removes later in this same run.
+                # is_delete_successful keeps the project in 'deleting'
+                # until the cluster is gone.
+                LOG.warning(
+                    "%s: COE cluster %s is still deleting, moving on",
+                    self.project.id,
+                    cluster.uuid,
+                )
 
 
 class ManilaArchiver(Archiver):

@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    Project expiry no longer abandons a project's delete when a Magnum
+    cluster takes longer than the wait to go. The timeout is logged and the
+    remaining clusters and archivers still run, so a load balancer the
+    cluster left on its network is removed by the Octavia archiver in the
+    same run and the cluster delete can then finish. The project stays in
+    ``deleting`` until its clusters are gone.
+  - |
+    Project expiry no longer asks Magnum to delete a cluster that is already
+    ``DELETE_IN_PROGRESS`` or waits on it again. Each stuck cluster used to
+    add four minutes to every nightly run.

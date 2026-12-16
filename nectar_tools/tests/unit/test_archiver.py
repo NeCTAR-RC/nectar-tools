@@ -1029,6 +1029,50 @@ class MagnumArchiverTests(test.TestCase):
                 magnum_exc.NotFound,
             )
 
+    def test_delete_resources_timeout_continues(self):
+        # A cluster that outlives the wait must not stop the clusters after
+        # it from being deleted.
+        ma = archiver.MagnumArchiver(PROJECT)
+        c1 = self._fake_cluster(name='cluster1', driver='heat')
+        c1.uuid = "c1"
+        c2 = self._fake_cluster(name='cluster2', driver='heat')
+        c2.uuid = "c2"
+        with test.nested(
+            mock.patch.object(ma, 'm_client'),
+            mock.patch('nectar_tools.expiry.archiver.time.sleep'),
+        ) as (mock_magnum, mock_sleep):
+            mock_magnum.clusters.list.return_value = [c1, c2]
+            mock_magnum.clusters.delete.__name__ = 'delete'
+            # clusters.get keeps finding the cluster, so the wait times out.
+
+            ma.delete_resources(force=True)
+
+            mock_magnum.clusters.delete.assert_has_calls(
+                [mock.call(c1.uuid), mock.call(c2.uuid)]
+            )
+
+    def test_delete_resources_skips_deleting_cluster(self):
+        # Magnum is already deleting the cluster, so asking again and
+        # waiting again only delays the rest of the project's delete.
+        ma = archiver.MagnumArchiver(PROJECT)
+        cluster = self._fake_cluster(
+            name='cluster1', driver='capi', status='DELETE_IN_PROGRESS'
+        )
+        with test.nested(
+            mock.patch.object(ma, 'm_client'),
+            mock.patch.object(ma, 'capi_client'),
+            mock.patch('nectar_tools.expiry.archiver.time.sleep'),
+        ) as (mock_magnum, mock_capi, mock_sleep):
+            mock_magnum.clusters.list.return_value = [cluster]
+            mock_magnum.clusters.delete.__name__ = 'delete'
+
+            ma.delete_resources(force=True)
+
+            mock_magnum.clusters.delete.assert_not_called()
+            mock_magnum.clusters.get.assert_not_called()
+            mock_sleep.assert_not_called()
+            mock_capi.patch_namespaced_custom_object.assert_not_called()
+
     def test_stop_resources_capi_cluster(self):
         ma = archiver.MagnumArchiver(PROJECT)
         cluster = self._fake_cluster(name='cluster1', driver='capi')
@@ -1887,6 +1931,38 @@ class ResourcerArchiverTests(test.TestCase):
             mock_nova_dr.assert_called_once_with(force=False)
             mock_cinder_dr.assert_called_once_with(force=False)
             mock_dq.assert_not_called()
+
+    @mock.patch('nectar_tools.auth.get_openstacksdk', new=mock.Mock())
+    def test_delete_resources_magnum_timeout_still_deletes_lbs(self):
+        # A cluster delete can be waiting on a load balancer the cluster
+        # left on its network. The octavia archiver runs after magnum, so a
+        # magnum timeout must not stop it from removing that load balancer.
+        ra = archiver.ResourceArchiver(
+            PROJECT, archivers=['magnum', 'octavia']
+        )
+        magnum_archiver, octavia_archiver = ra.archivers
+        cluster = mock.Mock()
+        cluster.project_id = PROJECT.id
+        cluster.uuid = 'cluster-uuid'
+        cluster.status = 'CREATE_COMPLETE'
+        cluster.stack_id = 'e6fc5721-d20f-4a08-9d4f-8f5e6c9e4f1b'
+        lb = mock.Mock()
+        with test.nested(
+            mock.patch.object(magnum_archiver, 'm_client'),
+            mock.patch.object(octavia_archiver, 'lb_client'),
+            mock.patch('nectar_tools.expiry.archiver.time.sleep'),
+        ) as (mock_magnum, mock_octavia, mock_sleep):
+            mock_magnum.clusters.list.return_value = [cluster]
+            mock_magnum.clusters.delete.__name__ = 'delete'
+            # clusters.get keeps finding the cluster, so the wait times out.
+            mock_octavia.load_balancers.return_value = [lb]
+
+            ra.delete_resources(force=True)
+
+            mock_magnum.clusters.delete.assert_called_once_with(cluster.uuid)
+            mock_octavia.delete_load_balancer.assert_called_once_with(
+                lb, cascade=True
+            )
 
 
 @mock.patch('nectar_tools.auth.get_session', new=mock.Mock())
